@@ -1,9 +1,13 @@
 # 实测记录：端到端演示与并发一致性压测
 
-本文件存档 2026-12-06 在构建沙箱中对**真实运行的 uvicorn 服务**执行的命令输出。
+本文件存档对**真实运行的 uvicorn 服务**执行的命令输出，最近一次为共享前缀索引改动后
+于 2026-12-06 重跑（除时间戳外响应体与改动前存档逐字一致）。
 服务以 Dockerfile 同款入口启动：`python -m uvicorn app.main:app --host 0.0.0.0 --port 8000`
 （Python 3.11.2 + FastAPI 0.165.2 + Pydantic 2.14.4 + uvicorn 0.55.0）。
 响应内容为程序真实输出，仅对并发压测中一行超长版本号列表做了摘要。
+
+> 查找工作量对照（索引 vs 线性基线、多入口共用源表、换表/批查交错）由
+> `scripts/lookup_bench.py` 产出，结果汇总于 README 第 7.4 节。
 
 ## 1. 端到端演示：`BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh`
 
@@ -517,6 +521,11 @@ UTC 2026-12-06 00:53:15
 
 ## 2. 并发查路 + 更新压测：`python scripts/concurrency_check.py http://127.0.0.1:8000 6`
 
+> 共享前缀索引改动后的重跑（5 秒）：`read batches=2030 write cycles=127`，
+> 胜出分布 `{'backup-core:10.10.0.254': 516, 'backup-peer:10.10.0.2': 1514}`，
+> `errors=0 invariant_violations=0`、`seed matrix restored: True`、`PASS`。
+> 下面是改动前同脚本 6 秒的结果，结论相同。
+
 4 个读线程持续批查 `vrf-office`，1 个写线程循环“恢复/删除 `backup-core` 的 10.10.0.0/16 + 切换导入顺序”，持续 6 秒。
 
 ```text
@@ -536,7 +545,7 @@ UTC 2026-12-06 00:53:15
 
 ## 3. 自动化测试
 
-`python -m pytest -q` → **41 passed**（详见仓库 `tests/` 与 README 第 7 节）。
+`python -m pytest -q` → **51 passed**（改动前 41 项 + 共享前缀索引 10 项；详见仓库 `tests/` 与 README 第 7 节）。
 
 ## 4. 在 Docker Compose 环境复现
 
@@ -545,5 +554,6 @@ docker compose up --build
 # 另开终端：
 BASE_URL=http://localhost:8000 bash scripts/demo.sh
 python scripts/concurrency_check.py http://localhost:8000 6
+python scripts/lookup_bench.py      # 查找工作量对照 + 换表/批查交错
 # 浏览器打开 http://localhost:8000/docs
 ```

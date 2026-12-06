@@ -6,6 +6,7 @@
 - 选路：**最长前缀优先**；同前缀时**本地路由优先**，再按**导入顺序**裁决；
 - 撤回源路由或导入关系后，新查询自动改走剩余可用路由，无可用路由则返回不可达；
 - 更新期间照常查路；**同一批结果取自同一套不可变配置快照**；**错误更新整体保留原配置**；
+- 每个域的本地路由表只建**一份**前缀索引，多个入口域共用；单地址查找按掩码长度分桶定位，**不随源表条数线性增长**；
 - Docker Compose 一键启动，Swagger 演示页：<http://localhost:8000/docs>。
 
 ---
@@ -17,13 +18,15 @@
 | 录入各域 IPv4 路由 | `PUT /api/domains/{domain}/routes`（单条 upsert）、`POST /api/domains/{domain}/routes/bulk`（批量，支持 `upsert`/`replace`） |
 | 录入可导入源域顺序 | `PUT /api/domains/{domain}/imports`（整体设置有序列表，空列表清空）、`POST .../imports`（末尾追加）、`DELETE .../imports/{source}`（撤关系） |
 | 按入口域 + 目的地址批查 | `POST /api/lookup/batch`（主接口）；另有 `POST /api/lookup` 别名、`GET /api/domains/{d}/lookup?ip=` 单查 |
-| 只导入源域本地路由、禁止二次转供 | `app/core.py::collect_candidates` 只遍历每个源域的 `Domain.routes`，**不递归**源域的 `sources`；种子中的 `vrf-chain` 专门验证此点 |
-| 最长前缀；同前缀本地优先、再按导入顺序 | `Candidate.rank_key = (-prefix_length, tier, source_order)`，本地 `tier=0`，导入 `tier=1` 且 `source_order` 为源域在列表中的下标 |
+| 只导入源域本地路由、禁止二次转供 | `app/core.py` 的 `DomainIndex.compile` 只引用每个源域的 `Domain.index`（源域本地表索引），**不递归**源域的 `sources`；种子中的 `vrf-chain` 专门验证此点 |
+| 最长前缀；同前缀本地优先、再按导入顺序 | `Candidate.rank_key = (-prefix_length, tier, source_order)`，本地 `tier=0`，导入 `tier=1` 且 `source_order` 为源域在列表中的下标；在线解析用 `DomainIndex.lookup` 在“最长命中层”内按导入顺序取首个源 |
 | 撤源路由 / 撤导入关系后改走剩余或不可达 | `DELETE .../routes/{prefix}`、`DELETE .../imports/{source}`、`DELETE /api/domains/{domain}`（删域并级联清理引用） |
-| 更新期间照常查路、同批同一套配置 | 配置为不可变 `Snapshot`；批处理只调用一次 `store.snapshot()`，候选表在该快照上构建一次；读路径不加写锁 |
-| 错误更新保留原配置 | 所有输入先校验、候选快照在 `Store.update` 锁内基于当前快照构造，**全部成功后才替换引用**；校验/构造抛错则旧快照不动；请求体格式错误由 Pydantic 返回 422 |
+| 更新期间照常查路、同批同一套配置 | 配置为不可变 `Snapshot`；批处理只调用一次 `store.snapshot()` 并复用该快照内的 `DomainIndex`；读路径不加写锁 |
+| 错误更新保留原配置 | 所有输入先校验、候选快照在 `Store.update` 锁内基于当前快照构造，**全部成功后才替换引用**；校验/构造抛错则旧快照与旧索引都不动；请求体格式错误由 Pydantic 返回 422 |
+| 多入口共用源表、单查不随源表条数线性增长 | 每个 `Domain` 构造时编成按前缀长度分桶的 `PrefixIndex`；入口域 `DomainIndex` 直接引用源域的同一份索引；单查只做 `(ip & mask)` 分桶哈希探测（IPv4 至多 33 层）；见 `scripts/lookup_bench.py` 实测 |
+| 仅改导入关系/顺序沿用原索引；换表/撤路出新版本 | `Domain.with_sources` 复用 `index`；`Domain.with_routes` 重建。快照内按需编译的 `DomainIndex` 只属于该版本；在途查询持有旧快照即持有旧索引，最后一个引用释放后回收 |
 | Docker Compose 启动、/docs 演示 | `Dockerfile` + `docker-compose.yml`；`/docs`（Swagger UI）、`/redoc`、`/openapi.json`；`/` 302 到 `/docs` |
-| 自测撤回与跨域批查 | `tests/` 41 个用例全部通过；`scripts/demo.sh` 真实 HTTP 端到端演示；`scripts/concurrency_check.py` 并发压测 |
+| 自测撤回与跨域批查 | `tests/` 51 个用例全部通过；`scripts/demo.sh` 真实 HTTP 端到端演示；`scripts/concurrency_check.py` 并发压测；`scripts/lookup_bench.py` 查找工作量对照与换表/批查交错试跑 |
 
 ---
 
@@ -38,18 +41,20 @@
 │   ├── schemas.py       # Pydantic 请求/响应模型与边界校验
 │   ├── core.py          # 不可变快照、线程安全 Store、LPM 裁决引擎
 │   └── seed.py          # 园区备份共享演示拓扑与预期查询矩阵
-├── tests/               # pytest 套件（41 用例）
+├── tests/               # pytest 套件（51 用例）
 │   ├── conftest.py
 │   ├── test_engine.py          # 选路规则（LPM/本地优先/顺序/禁止级联）
 │   ├── test_api_batch.py       # 批查 HTTP 契约、/docs、错误码
 │   ├── test_config_api.py      # 录入/校验/原子性/级联
 │   ├── test_withdrawal.py      # 撤回专项（路由/关系/域/失败更新保配置）
-│   └── test_consistency.py     # 快照一致性 + 多线程读写压测
+│   ├── test_consistency.py     # 快照一致性 + 多线程读写压测
+│   └── test_shared_index.py    # 共享前缀索引：多入口共用、索引复用、版本隔离与回收
 ├── scripts/
 │   ├── demo.sh               # 端到端 curl 演示（输出见 docs/demo-transcript.md）
-│   └── concurrency_check.py  # 对运行中服务的并发查路/更新不变量校验
+│   ├── concurrency_check.py  # 对运行中服务的并发查路/更新不变量校验
+│   └── lookup_bench.py       # 查找工作量对照（索引 vs 线性）与换表/批查交错试跑
 ├── docs/
-│   └── demo-transcript.md    # 本次实测的完整演示记录与并发结果
+│   └── demo-transcript.md    # 端到端演示记录与并发结果
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .dockerignore
@@ -199,10 +204,13 @@ curl -s http://localhost:8000/api/lookup/batch \
 ## 6. 一致性与并发设计
 
 - **不可变快照**：`Snapshot` 为 frozen dataclass，`domains` 包成 `MappingProxyType`；`Domain`/`Route` 同样 frozen，路由元组不可变。每次成功写操作产生 `version+1` 的新快照，旧快照可被在途查询无限期安全持有。
+- **共享前缀索引**：每个 `Domain` 在构造时把本地路由表编成按掩码长度分桶的 `PrefixIndex`（`{mask: {network: Route}}`，掩码降序）。入口域的 `DomainIndex` 只是对“本地索引 + 各导入源索引”的引用加导入顺序；多个入口域导入同一源域时引用**同一份** `PrefixIndex`，增设入口域不会复制整张源表。批处理只在一个快照内编译一次入口索引并复用。
+- **单查工作量**：一次解析先查本地索引得到本地最长命中下界，再按掩码由长到短探测导入源的分桶表；每条表只做一次 `(ip & mask) → network` 哈希查找，命中即停。因此工作量取决于目的地址实际命中的前缀长度层数（IPv4 至多 33 层）与导入源数，**不随源表条数线性增长**。
+- **索引生命周期**：仅改导入关系/顺序时 `Domain.with_sources` 沿用原索引，按新配置裁决；换表/撤路由 `Domain.with_routes` 重建并发布新版本。`DomainIndex` 缓存在所属 `Snapshot` 内，不进入任何全局缓存；被替换的旧索引由仍在用旧快照的在途查询持有，最后一个查询结束、引用释放后即被回收。
 - **写串行、读无锁**：`Store.update` 在一把 `threading.Lock` 内基于当前快照构造下一版并替换引用；`snapshot()` 不加锁直接返回引用（CPython 引用赋值原子，且对象不可变）。
-- **批内一致**：`POST /lookup/batch` 处理器只取一次 `store.snapshot()`，`resolve_batch` 在该快照上一次性构建候选表并解析全部目的地址；响应带 `config_version`。
-- **原子失败**：路由/导入的全部输入校验与“源域是否存在/是否重复/是否自引”等检查都在构造新快照期间完成；任何 `ConfigError` 在赋值前抛出，`self._snapshot` 保持原对象，版本号也不递增。Pydantic 层的格式错误在进处理器前即返回 422。
-- **并发实测**：`tests/test_consistency.py` 用 4 读线程 + 2 写线程压测 2 秒并断言同快照重复解析完全一致；`scripts/concurrency_check.py` 对真实 uvicorn 服务跑 6 秒（4 读线程 + 1 写线程循环撤回/恢复路由并切换顺序），结果见下节。
+- **批内一致**：`POST /lookup/batch` 处理器只取一次 `store.snapshot()`，`resolve_batch` 在该快照内复用同一份入口索引并解析全部目的地址；响应带 `config_version`。在途批次即使期间发生换表/撤路，也按开查版本查完。
+- **原子失败**：路由/导入的全部输入校验与“源域是否存在/是否重复/是否自引”等检查都在构造新快照期间完成；任何 `ConfigError` 在赋值前抛出，`self._snapshot` 保持原对象，版本号不递增，旧索引也继续有效。Pydantic 层的格式错误在进处理器前即返回 422。
+- **并发实测**：`tests/test_consistency.py` 用 4 读线程 + 2 写线程压测 2 秒并断言同快照重复解析完全一致；`tests/test_shared_index.py` 断言索引共享、复用、版本隔离与可回收；`scripts/concurrency_check.py` 与 `scripts/lookup_bench.py` 对真实/进程内服务做并发与交错试跑，结果见下节。
 
 ---
 
@@ -212,11 +220,11 @@ curl -s http://localhost:8000/api/lookup/batch \
 
 命令：`/tmp/venv/bin/python -m pytest -q`（Python 3.11.2 + 上述固定版本）
 
-结果：**41 passed**（覆盖选路规则 9 项、HTTP 批查/文档 12 项、配置管理与原子性 11 项、撤回专项 5 项、一致性/并发 4 项）。
+结果：**51 passed**（覆盖选路规则 9 项、HTTP 批查/文档 12 项、配置管理与原子性 11 项、撤回专项 5 项、一致性/并发 4 项、共享前缀索引 10 项）。
 
 ### 7.2 端到端演示（真实 uvicorn + curl）
 
-以 Dockerfile 同款命令启动 `uvicorn app.main:app --host 0.0.0.0 --port 8000`，执行 `bash scripts/demo.sh`，502 行完整输出存档于 [`docs/demo-transcript.md`](docs/demo-transcript.md)。关键实测：
+以 Dockerfile 同款命令启动 `uvicorn app.main:app --host 0.0.0.0 --port 8000`，执行 `bash scripts/demo.sh`，502 行输出存档于 [`docs/demo-transcript.md`](docs/demo-transcript.md)。本次改动后重跑同一脚本，除时间戳外的响应体与存档逐字一致。关键实测：
 
 - 9 地址 office 批查、5 地址 dmz 批查、4 地址 chain 批查的命中/来源/下一跳与第 5 节矩阵逐字一致；
 - `DELETE .../routes/10.10.0.0/16` → HTTP 200，`config_version 3`；随后批查 `10.10.2.7` 变为 `backup-peer / 10.10.0.2`；
@@ -226,20 +234,53 @@ curl -s http://localhost:8000/api/lookup/batch \
 
 ### 7.3 并发查路/更新压测
 
-命令：`python3 scripts/concurrency_check.py http://127.0.0.1:8000 6`
+命令：`python3 scripts/concurrency_check.py http://127.0.0.1:8000 6`（本次改动后重跑）
 
 ```
-[done] read batches=2433 write cycles=156
+[done] read batches=2483 write cycles=156
 [done] config versions observed: 5 .. 627（更新期间读请求跨越数百个快照版本）
-[done] winner distribution for 10.10.2.7: {'backup-core:10.10.0.254': 618, 'backup-peer:10.10.0.2': 1815}
+[done] winner distribution for 10.10.2.7: {'backup-core:10.10.0.254': 594, 'backup-peer:10.10.0.2': 1889}
 [done] errors=0 invariant_violations=0
 [reset-check] seed matrix restored: True
 [result] PASS
 ```
 
-即：约 2.4k 个批查与 600+ 次写操作并发期间零错误；被频繁改写的争议前缀只出现两种“某一已提交配置下的合法结果”，本地 `/24` 在所有批次中始终不变，`8.8.8.8` 始终不可达——没有跨配置撕裂。
+即：约 2.5k 个批查与 600+ 次写操作并发期间零错误；被频繁改写的争议前缀只出现两种“某一已提交配置下的合法结果”，本地 `/24` 在所有批次中始终不变，`8.8.8.8` 始终不可达——没有跨配置撕裂。（上行为改动后的一次重跑；改动前的存档数字为 `read batches=2433 / write cycles=156 / core:peer=618:1815`，结论一致。）
 
-### 7.4 Docker 相关验证
+### 7.4 查找工作量对照与换表/批查交错（`scripts/lookup_bench.py`）
+
+命令：`python /tmp/venv/bin/python scripts/lookup_bench.py`（Python 3.11.2，同依赖版本；下列为一次代表性实测，微基准逐次有波动）
+
+**1) 同一地址、不同源表规模：共享前缀索引 vs 原线性扫描基线**
+
+| 源表路由数 | 索引每次探测层数 | 索引 μs/次 | 线性基线扫描条数/次 | 线性 μs/次 | 加速 |
+| --- | --- | --- | --- | --- | --- |
+| 1,001 | 1.0 | 23.5 | 1,001 | 768.44 | 33× |
+| 10,001 | 1.0 | 14.72 | 10,001 | 8,566.60 | 582× |
+| 30,001 | 1.0 | 21.03 | 30,001 | 26,511.24 | 1,260× |
+
+索引侧单查耗时基本恒定（源表 x30 仍约 20μs），线性基线随条数同步增长。
+
+**2) 同一批 500 个目的地址、不同源表规模**
+
+| 源表路由数 | 索引整批 | 线性整批 | 加速 |
+| --- | --- | --- | --- |
+| 1,001 | 0.0159 s | 0.4503 s | 28× |
+| 10,001 | 0.0166 s | 4.1932 s | 252× |
+| 30,001 | 0.0149 s | 13.3879 s | 898× |
+
+**3) 64 个入口域共用一张 30,001 条路由的源表**
+
+`distinct_source_index_objects_referenced=1`、`shared_source_index_is_source_index=true`、
+`source_routes_referenced_total=1,920,064` 但去重后的路由对象仅 `30,001` 个；
+再增设第 65 个入口域并完成 10 次查路共耗时约 `1.9 ms`、净分配 `3,848` 字节——没有复制整张源表。
+
+**4) 换表/撤路与批查交错（进程内，3 秒）**
+
+`read_batches=1453`、`write_cycles=19853`、观察到版本 `1..59557`、
+`mismatches=0`（每批两次复算结果完全一致，无跨版本撕裂）、`errors=0`、`final_replay_ok=true`。
+
+### 7.5 Docker 相关验证
 
 - `docker-compose.yml` 已用 PyYAML 解析，服务定义与端口/健康检查字段正确；
 - Dockerfile 基础镜像 `python:3.11-slim`、依赖 `fastapi==0.165.2` / `uvicorn[standard]==0.55.0` 与本次实测环境一致（均从 PyPI 安装成功）；
@@ -256,7 +297,7 @@ curl -s http://localhost:8000/api/lookup/batch \
 4. **无鉴权/审计**：接口面向可信园区内网演示；生产使用应加认证、授权、TLS 与操作审计（uvicorn 仅输出访问日志）。
 5. **路由能力边界**：仅静态 IPv4 CIDR + 单下一跳，不支持 IPv6、ECMP 多下一跳、路由属性/度量、BGP/OSPF 等动态协议；目的地址按严格 IPv4 字面量校验。
 6. **批量上限**：单批最多 1000 个目的、导入源最多 64 个、单域批量路由最多 500 条（可按需要调整 `schemas.py` 中的边界）。
-7. 测试中的并发压测为进程内/本机 HTTP 量级；未做长稳与性能基准（如 QPS/延迟分位），后续可加 `locust` 或 `pytest-benchmark`。
+7. 测试中的并发压测为进程内/本机 HTTP 量级；`lookup_bench.py` 只是单机微基准（对比索引与线性扫描，非服务端 QPS/延迟分位），未做长稳；后续可加 `locust` 或 `pytest-benchmark`。索引常驻内存，其占用约为源表路由数的 1–2 倍指针开销（本基准 30k 路由索引构建 <0.2 s）。
 
 ---
 
@@ -275,6 +316,9 @@ BASE_URL=http://127.0.0.1:8000 bash scripts/demo.sh
 # 4) 并发一致性压测
 python scripts/concurrency_check.py http://127.0.0.1:8000 6
 
-# 5) 浏览器交互演示
+# 5) 查找工作量对照 + 多入口共用源表 + 换表/批查交错
+python scripts/lookup_bench.py
+
+# 6) 浏览器交互演示
 #    http://localhost:8000/docs
 ```
