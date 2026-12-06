@@ -1,0 +1,10 @@
+[project]
+name = "vrf-backup-segment-sharing"
+version = "1.0.0"
+description = "园区备份网段共享给虚拟路由域的 FastAPI 批查服务"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"

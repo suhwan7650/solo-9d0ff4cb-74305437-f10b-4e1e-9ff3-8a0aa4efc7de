@@ -1,0 +1,18 @@
+services:
+  vrf-route-sharing:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vrf-route-sharing:1.0.0
+    container_name: vrf-route-sharing
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
